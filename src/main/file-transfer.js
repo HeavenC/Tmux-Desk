@@ -234,27 +234,27 @@ function contentDisposition(name) {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
-// Only types worth a better default than octet-stream on a phone (iOS picks the
-// preview from it). Never text/html or SVG — files are served from the app's own
-// origin, and a type the browser would execute must not get one.
-const DOWNLOAD_TYPES = {
-  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
-  '.webp': 'image/webp', '.heic': 'image/heic', '.pdf': 'application/pdf',
-  '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.log': 'text/plain; charset=utf-8',
-  '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.zip': 'application/zip',
-  '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg',
+/* A download must end up as a saved file, whatever it is. Safari on iOS opens
+   anything it can display — a PDF above all — in a preview, attachment
+   disposition or not, so no file is announced as its real type. nosniff is the
+   other half: without it iOS works the type back out from the file name
+   (WebCoreURLResponseIOS.mm, adjustMIMETypeIfNecessary) and previews it anyway.
+   The saved file is still recognized, by its extension.
+
+   It is also the safe choice: these bytes come from the app's own origin, where
+   HTML or SVG must never be rendered. The sandbox policy backs that up. */
+const DOWNLOAD_HEADERS = {
+  'Content-Type': 'application/octet-stream',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': 'sandbox',
+  'Cache-Control': 'no-store',
 };
 
 async function sendSessionFile(res, file, { headOnly = false } = {}) {
   res.writeHead(200, {
-    'Content-Type': DOWNLOAD_TYPES[path.extname(file.name).toLowerCase()] || 'application/octet-stream',
+    ...DOWNLOAD_HEADERS,
     'Content-Length': String(file.size),
     'Content-Disposition': contentDisposition(file.name),
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    // Belt and braces for the attachment disposition: even if something renders
-    // the body, it runs with no script and no access to this origin.
-    'Content-Security-Policy': 'sandbox',
   });
   if (headOnly) {
     res.end();
@@ -477,6 +477,7 @@ async function copyIntoDirectory(sources, destDir) {
 }
 
 module.exports = {
+  DOWNLOAD_HEADERS,
   MAX_TRANSFER_BYTES,
   TransferError,
   contentDisposition,

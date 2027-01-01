@@ -27,6 +27,7 @@ const {
   MAX_UPLOAD_BYTES,
 } = require('../main/upload-file');
 const {
+  DOWNLOAD_HEADERS,
   hostUrl,
   listSessionDirectory,
   openSessionFile,
@@ -563,10 +564,10 @@ function startWebServer({
     return sendJson(res, 200, { ok: true, ...uploaded });
   }
 
-  const RELAYED_DOWNLOAD_HEADERS = [
-    'content-type', 'content-length', 'content-disposition', 'cache-control',
-    'x-content-type-options', 'content-security-policy',
-  ];
+  // Only what describes this one file. How a browser should treat it is decided
+  // here (DOWNLOAD_HEADERS): the upstream may run a version that still announces
+  // real types.
+  const RELAYED_DOWNLOAD_HEADERS = ['content-length', 'content-disposition'];
 
   async function relayFilesRequest(req, res, connection, action, url, upstreamSession) {
     const params = { token: connection.token, session: upstreamSession };
@@ -585,7 +586,7 @@ function startWebServer({
     if (action === 'download') {
       const upstream = await streamRequest(target, { method: req.method });
       if (upstream.statusCode !== 200) await readJsonResponse(upstream, { label }); // throws the upstream's error
-      const headers = {};
+      const headers = { ...DOWNLOAD_HEADERS };
       for (const name of RELAYED_DOWNLOAD_HEADERS) {
         if (upstream.headers[name] !== undefined) headers[name] = upstream.headers[name];
       }

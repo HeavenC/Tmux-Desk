@@ -82,7 +82,8 @@ Electron + xterm.js@6 的 tmux 图形前端。桌面端 renderer 在 `src/render
 - **坑：下载前必须先 `HEAD`**。`<a download>` 碰到错误响应时浏览器会把错误 JSON **当成那个文件保存下来**；所以先 HEAD，失败再 GET 一次读出错误文案 toast。
 - **坑：`fs.cp` 往自己刚 `mkdir` 占好的空目录里拷要 `errorOnExist: false`**，否则直接 `ERR_FS_CP_EEXIST`（目录是我们自己的空占位，不存在覆盖风险）。
 - **坑：主进程抛的错误类不要改 `name`**。Electron 把 IPC 异常序列化成 `<name>: <message>`，renderer 的 `friendlyError` 只剥 `Error:` 前缀，`TransferError: 已取消` 会原样显示。
-- 下载文件名用 RFC 5987（`filename*=UTF-8''…`）带原名，另给 ASCII 兜底；下载响应一律 `attachment` + `CSP: sandbox` + `nosniff`，HTML/SVG 不给真实 MIME——文件是从 app 自己的 origin 发出去的，能执行的类型绝不能被渲染。
+- 下载文件名用 RFC 5987（`filename*=UTF-8''…`）带原名，另给 ASCII 兜底；下载响应一律 `attachment` + `CSP: sandbox` + `nosniff` + `application/octet-stream`（`DOWNLOAD_HEADERS`），HTML/SVG 绝不能给真实 MIME——文件是从 app 自己的 origin 发出去的，能执行的类型绝不能被渲染。
+- **坑（2027-01-01，用户在 iOS Safari 上遇到）：点「下载」PDF 直接打开预览，没有保存**。iOS Safari 对能显示的类型会无视 `attachment`，所以任何文件都**不报真实类型**（之前给 PDF / 图片 / 文本等报了）。`nosniff` 缺一不可：没有它，iOS 会按文件名把类型重新推回 PDF（WebKit `WebCoreURLResponseIOS.mm` 的 `adjustMIMETypeIfNecessary`）。存下来的文件靠扩展名识别，不受影响。中继时这几个头由**本机**决定，不透传上游的：上游可能还是旧版。本机没有 iOS 模拟器，只能真机确认。
 - 顺手修：文件面板路径标签是 `direction: rtl`（为了从左边截断），开头的 `~/` 会被排到末尾（显示成 `Documents/…/terminal-cli/~`）；文本前加一个 U+200E（LRM）即可。浏览器端 `.files-path` 同理。
 - 验证：`test/file-transfer.test.js`（单元 + 两台真 web-server 串成中继 + 桌面 bridge 两跳）；手动 e2e `test/manual/remote-files-e2e.js`（真 Electron，17 项）、`test/manual/webapp-files-e2e.js`（headless Chrome 手机尺寸，含分享链接，16 项）。**坑：开发 checkout 里 node-pty 的 `prebuilds/darwin-*/spawn-helper` 可能没有可执行位**，终端 attach 报 `posix_spawnp failed`（桌面和 web 端都会）；webapp e2e 遇到时会把「引用到终端」一步标成 skipped，不算失败。
 

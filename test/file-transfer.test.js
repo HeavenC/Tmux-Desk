@@ -286,6 +286,53 @@ test('web API: full token, single-session share and a relayed host all transfer 
   }
 });
 
+test('downloads are never announced as something a browser would preview', async () => {
+  const http = require('node:http');
+  const root = await mkdtemp(join(tmpdir(), 'tmux-desk-download-type-'));
+  const names = ['合同.pdf', 'photo.JPG', 'notes.txt', 'clip.mp4', 'page.html'];
+  for (const name of names) await writeFile(join(root, name), name);
+  // A peer on an older version: real type, no nosniff.
+  const old = http.createServer((req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf', 'Content-Length': '4', 'Content-Disposition': 'attachment; filename="old.pdf"',
+    });
+    res.end(req.method === 'HEAD' ? undefined : '%PDF');
+  });
+  await new Promise((resolve) => old.listen(0, '127.0.0.1', resolve));
+  const store = new PreferencesStore({ filePath: join(root, 'prefs', 'preferences.json'), createId: () => 'c1' });
+  await store.addRemoteConnection({ base: `http://127.0.0.1:${old.address().port}`, token: 'old', label: 'old' });
+  await store.setRemoteReshare('remote-c1', true);
+  const host = await startWebServer({
+    port: 0, host: '127.0.0.1', token: 'T', preferencesStore: store, service: serviceFor([{ id: '$1', name: 'proj', dir: root }]),
+  });
+  try {
+    const request = (session, path, method) => fetch(
+      `http://127.0.0.1:${host.port}/api/files/download?token=T&session=${session}&path=${encodeURIComponent(path)}`, { method },
+    );
+    const assertSaved = (response, label) => {
+      assert.equal(response.status, 200, label);
+      assert.equal(response.headers.get('content-type'), 'application/octet-stream', label);
+      assert.equal(response.headers.get('x-content-type-options'), 'nosniff', label);
+      assert.match(response.headers.get('content-disposition'), /^attachment;/, label);
+    };
+    for (const method of ['HEAD', 'GET']) {
+      for (const name of names) {
+        const response = await request('$1', join(root, name), method);
+        assertSaved(response, `${method} ${name}`);
+        if (method === 'GET') assert.equal(await response.text(), name);
+      }
+      const relayed = await request('r:remote-c1:$1', '/x/old.pdf', method);
+      assertSaved(relayed, `${method} relayed`);
+      assert.match(relayed.headers.get('content-disposition'), /old\.pdf/);
+      if (method === 'GET') assert.equal(await relayed.text(), '%PDF');
+    }
+  } finally {
+    await host.close();
+    await new Promise((resolve) => old.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('a host without the file endpoints is reported as an old version, not a bug', async () => {
   const http = require('node:http');
   const old = http.createServer((req, res) => {

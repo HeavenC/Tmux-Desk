@@ -61,6 +61,7 @@ async function main() {
   for (const dir of [path.join(project, 'src'), other, downloads]) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(project, '说明.md'), '# 说明\n');
   fs.writeFileSync(path.join(project, '.env'), 'SECRET=1');
+  fs.writeFileSync(path.join(project, 'src', '报价 1.pdf'), '%PDF-1.4\n%%EOF\n');
   fs.writeFileSync(path.join(project, 'src', 'main.go'), 'package main\n');
   fs.writeFileSync(path.join(scratch, 'from phone.png'), Buffer.alloc(300 * 1024, 3));
   fs.writeFileSync(path.join(scratch, 'shared.txt'), 'via share link');
@@ -117,7 +118,11 @@ async function main() {
 
     await clickRow(cdp, 'src');
     await waitFor(cdp, `document.getElementById('files-path').title.endsWith('/src')`);
-    check('navigates into a folder', JSON.stringify(await rowNames(cdp)), JSON.stringify(['main.go']));
+    check('navigates into a folder', JSON.stringify(await rowNames(cdp)), JSON.stringify(['报价 1.pdf', 'main.go']));
+    await clickRow(cdp, '报价 1.pdf');
+    await cdp.evaluate(`document.querySelector('.file-row.selected .file-row-actions .btn.primary').click()`);
+    check('a PDF is saved, not previewed', await waitForFile(path.join(downloads, '报价 1.pdf')), true);
+    check('and the page stays where it was', await cdp.evaluate(`!document.getElementById('files-modal').hidden`), true);
     check('up row leads back', await cdp.evaluate(`document.querySelector('#files-list .file-row.up .file-row-meta')?.textContent`), 'project');
     await cdp.evaluate(`document.querySelector('#files-list .file-row.up .file-row-main').click()`);
     await waitFor(cdp, `document.getElementById('files-path').title.endsWith('/project')`);
