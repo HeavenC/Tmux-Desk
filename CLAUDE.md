@@ -86,6 +86,16 @@ Electron + xterm.js@6 的 tmux 图形前端。桌面端 renderer 在 `src/render
 - 顺手修：文件面板路径标签是 `direction: rtl`（为了从左边截断），开头的 `~/` 会被排到末尾（显示成 `Documents/…/terminal-cli/~`）；文本前加一个 U+200E（LRM）即可。浏览器端 `.files-path` 同理。
 - 验证：`test/file-transfer.test.js`（单元 + 两台真 web-server 串成中继 + 桌面 bridge 两跳）；手动 e2e `test/manual/remote-files-e2e.js`（真 Electron，17 项）、`test/manual/webapp-files-e2e.js`（headless Chrome 手机尺寸，含分享链接，16 项）。**坑：开发 checkout 里 node-pty 的 `prebuilds/darwin-*/spawn-helper` 可能没有可执行位**，终端 attach 报 `posix_spawnp failed`（桌面和 web 端都会）；webapp e2e 遇到时会把「引用到终端」一步标成 skipped，不算失败。
 
+### Web 端上传进度浮条（2027-01-01）
+- 终端里的「文件」按钮 / 拖拽（`/api/upload-file`、`/api/paste-image`）和文件面板的上传（`/api/files/upload`）共用一个 `uploads` 队列和一个 `#upload-tray`：总进度 + 速度 + 剩余时间，展开后每个文件一行，可单个或全部取消。测速和汇总是纯函数 `src/webapp/upload-progress.js`（测试 `test/upload-progress.test.js`）。
+- **不挡操作是硬要求**：浮条挂在终端视图里一个零高度的 `.upload-slot-float` 上（占高度会让 xterm 重新 fit、tmux 跟着 resize）；列表页和文件面板里则正常占位。`#upload-tray` 只有一份 DOM，由 `placeUploadTray()` 在三个 `.upload-slot` 之间搬。整个浮条 `mousedown` 都 `preventDefault`，否则点一下就把焦点（手机上是键盘）从终端抢走。默认在右上角，`keepTrayOffCursor()` 发现盖住光标所在行就换到底部（新会话的提示符在最上面）。
+- **两条队列**（`terminal` / `files`），各自串行：往目录里传几个 GB 不能卡住一张要贴进提示符的截图。
+- **会话在入队时就固定**，不能在上传完再读 `state.currentSession`：上传期间用户可以切会话，否则 `@路径` 会打进别的会话。完成时原会话不在屏幕上（或 WS 没 `ready`）就记成「待引用」，回到该会话后点「引用 N 个」。整批的 `@路径` 在最后一次性打入，不逐个打：用户边传边打字，逐个插会散落在句子中间。
+- 速度按**文件字节**算（base64 请求体比文件大 1/3，按比例折回），3 秒滑动窗口，算到「现在」而不是最后一个事件，所以断流时会降到 0。计时从真正 `send()` 开始，算上编码和建连接的话第一个读数会明显偏低。
+- base64 按 3MB（必须是 3 的倍数）分块编码再拼成 Blob，避免在主线程上拼 40MB 的字符串。
+- 文件拖到没人接的地方，浏览器会直接打开它、整页连同上传一起没了，所以 `window` 上有兜底拦截。
+- 验证：`test/manual/webapp-upload-e2e.js`（headless Chrome + CDP 限速，30 项；`CHROME=` 可指定浏览器路径，`HOME` 指到临时目录，贴图接口用桩代替以免改掉本机剪贴板）。
+
 ### 验证手段（本次沙箱）
 - 桌面：`tmux -L applesk -f /dev/null new-session -d -s keepalive` 起干净 socket（`-f /dev/null` 防 continuum 把真实会话恢复进来），再 `TMUX_DESK_SOCKET=applesk TMUX_DESK_PREFERENCES_FILE=<临时> npx electron . --remote-debugging-port=9223`，用 CDP `Runtime.evaluate` 点按钮 + `Page.captureScreenshot`（配 `SHOT_BG` 底色覆盖）截明暗两套。
 - 手机端：沙箱 web server（`TMUX_DESK_WEB_TOKEN=... TMUX_DESK_WEB_PORT=8899 node src/server/index.js`）+ `Google Chrome --headless=new --window-size=390,844 --screenshot`。**注意 `--force-device-scale-factor=2` 会把 CSS 视口砍半**，截出来的溢出是假象，别照着改布局。

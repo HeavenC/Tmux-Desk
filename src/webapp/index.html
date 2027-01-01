@@ -49,6 +49,7 @@
           <button id="list-retry-btn" class="btn" data-i18n="common.retry" type="button">重试</button>
         </div>
       </div>
+      <div id="upload-slot-list" class="upload-slot upload-slot-docked" hidden></div>
     </section>
 
     <section id="view-terminal" class="view" hidden>
@@ -66,6 +67,26 @@
         <button id="theme-btn-term" class="icon-btn theme-btn" data-i18n-aria="theme.toggle" aria-label="切换主题" type="button">&#x263E;</button>
         <select id="window-picker" class="window-picker" data-i18n-aria="term.windowAria" aria-label="tmux 窗口" hidden></select>
       </header>
+      <!-- Zero-height anchor: the tray hangs off it over the terminal's top-right
+           corner, so showing it never resizes the grid (and tmux with it). The
+           one tray element moves between the three .upload-slot's as the view
+           changes — see placeUploadTray(). -->
+      <div id="upload-slot-terminal" class="upload-slot upload-slot-float">
+        <section id="upload-tray" class="upload-tray" data-i18n-aria="uploads.aria" aria-label="上传进度" hidden>
+          <div class="upload-head">
+            <button id="upload-toggle" class="upload-toggle" type="button" aria-expanded="false" aria-controls="upload-list">
+              <span class="upload-summary">
+                <span id="upload-title" class="upload-title"></span>
+                <span id="upload-stats" class="upload-stats"></span>
+              </span>
+              <svg class="upload-chevron" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="upload-action" class="btn secondary btn-sm upload-action" type="button" hidden></button>
+          </div>
+          <div id="upload-bar" class="file-transfer-bar upload-bar" role="progressbar" data-i18n-aria="uploads.aria" aria-label="上传进度" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+          <div id="upload-list" class="upload-list" role="list" hidden></div>
+        </section>
+      </div>
       <div id="terminal-container" class="terminal-container"></div>
       <!-- Desktop-browser drag & drop target. Touch clients never fire drag
            events, so it simply stays hidden there. -->
@@ -173,7 +194,7 @@
           <button id="files-close" class="btn secondary btn-sm" data-i18n="common.close" type="button">关闭</button>
         </header>
         <div id="files-list" class="files-list" role="list"></div>
-        <div id="files-transfers" class="files-transfers" aria-live="polite" hidden></div>
+        <div id="upload-slot-files" class="upload-slot" hidden></div>
         <div id="files-drop" class="files-drop" hidden>
           <p id="files-drop-text" class="drop-overlay-card files-drop-card"></p>
         </div>

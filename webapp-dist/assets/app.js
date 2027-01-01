@@ -11990,6 +11990,86 @@ ${s3.join("\n")}
     }
   });
 
+  // src/webapp/upload-progress.js
+  var require_upload_progress = __commonJS({
+    "src/webapp/upload-progress.js"(exports, module) {
+      "use strict";
+      var SPEED_WINDOW_MS = 3e3;
+      var SPEED_MIN_SPAN_MS = 600;
+      function createSpeedMeter2({ windowMs = SPEED_WINDOW_MS, minSpanMs = SPEED_MIN_SPAN_MS } = {}) {
+        let total = 0;
+        let samples = [];
+        const prune = (now) => {
+          while (samples.length > 1 && samples[1].at <= now - windowMs) samples.shift();
+        };
+        return {
+          /** Forget everything; there is no rate until the next start(). */
+          reset() {
+            total = 0;
+            samples = [];
+          },
+          /** Start timing when bytes start moving. No-op if already running, so a
+              meter shared by several files times them as one stretch. */
+          start(now) {
+            if (!samples.length) samples.push({ at: now, total });
+          },
+          add(bytes, now) {
+            this.start(now);
+            total += Math.max(0, bytes);
+            samples.push({ at: now, total });
+            prune(now);
+          },
+          /** Bytes per second, or null while there is too little to go on. */
+          rate(now) {
+            if (!samples.length) return null;
+            prune(now);
+            const span = now - samples[0].at;
+            return span < minSpanMs ? null : (total - samples[0].total) / span * 1e3;
+          }
+        };
+      }
+      function secondsLeft2(remainingBytes, rate) {
+        if (!Number.isFinite(rate) || rate <= 0 || remainingBytes <= 0) return null;
+        return Math.ceil(remainingBytes / rate);
+      }
+      function fractionOf2(loaded, total) {
+        return total > 0 ? Math.min(1, loaded / total) : 0;
+      }
+      function summarizeUploads2(transfers) {
+        const summary = {
+          count: 0,
+          settled: 0,
+          done: 0,
+          failed: 0,
+          active: 0,
+          loaded: 0,
+          total: 0
+        };
+        for (const { status, loaded, total } of transfers) {
+          if (status === "canceled") continue;
+          summary.count += 1;
+          if (status === "failed") {
+            summary.failed += 1;
+            summary.settled += 1;
+            continue;
+          }
+          if (status === "done") {
+            summary.done += 1;
+            summary.settled += 1;
+          } else {
+            summary.active += 1;
+          }
+          summary.loaded += loaded;
+          summary.total += total;
+        }
+        summary.fraction = fractionOf2(summary.loaded, summary.total);
+        summary.position = Math.min(summary.count, summary.settled + 1);
+        return summary;
+      }
+      module.exports = { createSpeedMeter: createSpeedMeter2, fractionOf: fractionOf2, secondsLeft: secondsLeft2, summarizeUploads: summarizeUploads2 };
+    }
+  });
+
   // src/webapp/i18n.js
   var require_i18n = __commonJS({
     "src/webapp/i18n.js"(exports, module) {
@@ -12055,6 +12135,21 @@ ${s3.join("\n")}
           "files.uploadedTo": "\u5DF2\u4E0A\u4F20\u5230 {dir}",
           "files.uploadedToast": "\u5DF2\u4E0A\u4F20 {n} \u4E2A\u6587\u4EF6",
           "files.dropHint": "\u677E\u5F00\u5373\u4E0A\u4F20\u5230 {dir}",
+          "uploads.aria": "\u4E0A\u4F20\u8FDB\u5EA6",
+          "uploads.many": "\u6B63\u5728\u4E0A\u4F20 {n}/{total}",
+          "uploads.queued": "\u6392\u961F\u4E2D",
+          "uploads.preparing": "\u51C6\u5907\u4E2D\u2026",
+          "uploads.confirming": "\u7B49\u5F85\u4E3B\u673A\u786E\u8BA4\u2026",
+          "uploads.secondsLeft": "\u5269 {n} \u79D2",
+          "uploads.minutesLeft": "\u5269 {n} \u5206\u949F",
+          "uploads.hoursLeft": "\u5269 {h} \u5C0F\u65F6 {m} \u5206",
+          "uploads.done": "\u5DF2\u4E0A\u4F20",
+          "uploads.failedCount": "{n} \u4E2A\u6587\u4EF6\u4E0A\u4F20\u5931\u8D25",
+          "uploads.pendingCount": "{n} \u4E2A\u6587\u4EF6\u5F85\u5F15\u7528",
+          "uploads.pendingIn": "\u5DF2\u4E0A\u4F20\uFF0C\u5F85\u5F15\u7528\u5230\u300C{name}\u300D",
+          "uploads.insert": "\u5F15\u7528 {n} \u4E2A",
+          "uploads.cancelAll": "\u5168\u90E8\u53D6\u6D88",
+          "uploads.clear": "\u6E05\u9664",
           "quick.keyboard": "\u952E\u76D8",
           "quick.copy": "\u590D\u5236",
           "quick.file": "\u6587\u4EF6",
@@ -12095,14 +12190,11 @@ ${s3.join("\n")}
           "toast.pickComboKey": "\u8BF7\u5148\u6307\u5B9A\u7EC4\u5408\u952E\u4E2D\u7684\u6309\u952E",
           "toast.fullscreenDenied": "\u5168\u5C4F\u88AB\u6D4F\u89C8\u5668\u62D2\u7EDD",
           "toast.fullscreenSafariHint": "\u5728 Safari \u4E2D\u70B9\u51FB\u5206\u4EAB \u2192 \u6DFB\u52A0\u5230\u4E3B\u5C4F\u5E55\uFF0C\u5373\u53EF\u5168\u5C4F\u4F7F\u7528",
-          "toast.imageSending": "\u6B63\u5728\u8D34\u56FE\u2026",
           "toast.imagePasted": "\u56FE\u7247\u5DF2\u7C98\u8D34\uFF0C\u82E5\u65E0\u53CD\u5E94\u8BF7\u624B\u52A8\u6309 \u2303V",
           "toast.imageDecodeFailed": "\u65E0\u6CD5\u8BFB\u53D6\u8FD9\u5F20\u56FE\u7247",
-          "toast.fileSending": "\u6B63\u5728\u4E0A\u4F20\u6587\u4EF6\u2026",
           "toast.filePathSent": "\u5DF2\u53D1\u9001\u6587\u4EF6\u8DEF\u5F84",
           "toast.fileReadFailed": "\u65E0\u6CD5\u8BFB\u53D6\u8FD9\u4E2A\u6587\u4EF6",
           "toast.fileTooLarge": "\u6587\u4EF6\u8FC7\u5927\uFF08\u4E0A\u9650 32 MB\uFF09",
-          "toast.fileFailed": "\u4E0A\u4F20\u5931\u8D25\uFF1A",
           "toast.filesPathsSent": "\u5DF2\u53D1\u9001 {n} \u4E2A\u6587\u4EF6\u8DEF\u5F84",
           "error.badResponse": "\u670D\u52A1\u5668\u54CD\u5E94\u683C\u5F0F\u9519\u8BEF",
           "error.requestFailed": "\u8BF7\u6C42\u5931\u8D25",
@@ -12172,6 +12264,21 @@ ${s3.join("\n")}
           "files.uploadedTo": "Uploaded to {dir}",
           "files.uploadedToast": "Uploaded {n} file(s)",
           "files.dropHint": "Drop to upload to {dir}",
+          "uploads.aria": "Upload progress",
+          "uploads.many": "Uploading {n}/{total}",
+          "uploads.queued": "Queued",
+          "uploads.preparing": "Preparing\u2026",
+          "uploads.confirming": "Waiting for the host\u2026",
+          "uploads.secondsLeft": "{n}s left",
+          "uploads.minutesLeft": "{n}m left",
+          "uploads.hoursLeft": "{h}h {m}m left",
+          "uploads.done": "Uploaded",
+          "uploads.failedCount": "{n} upload(s) failed",
+          "uploads.pendingCount": "{n} file(s) to reference",
+          "uploads.pendingIn": "Uploaded, not yet referenced in \u201C{name}\u201D",
+          "uploads.insert": "Reference {n}",
+          "uploads.cancelAll": "Cancel all",
+          "uploads.clear": "Clear",
           "quick.keyboard": "Keyboard",
           "quick.copy": "Copy",
           "quick.file": "File",
@@ -12212,14 +12319,11 @@ ${s3.join("\n")}
           "toast.pickComboKey": "Pick the key for this combo first",
           "toast.fullscreenDenied": "Fullscreen was denied by the browser",
           "toast.fullscreenSafariHint": "In Safari, tap Share \u2192 Add to Home Screen to use fullscreen",
-          "toast.imageSending": "Pasting image\u2026",
           "toast.imagePasted": "Image pasted \u2014 press \u2303V manually if nothing happened",
           "toast.imageDecodeFailed": "Couldn't read that image",
-          "toast.fileSending": "Uploading file\u2026",
           "toast.filePathSent": "Sent the file path",
           "toast.fileReadFailed": "Couldn't read that file",
           "toast.fileTooLarge": "File too large (32 MB max)",
-          "toast.fileFailed": "Upload failed: ",
           "toast.filesPathsSent": "Sent {n} file paths",
           "error.badResponse": "Malformed server response",
           "error.requestFailed": "Request failed",
@@ -12282,6 +12386,7 @@ ${s3.join("\n")}
   } = require_quick_key();
   var { createSpring, createVelocityTracker, project, rubberband } = require_spring();
   var { pathReference } = require_terminal_path();
+  var { createSpeedMeter, fractionOf, secondsLeft, summarizeUploads } = require_upload_progress();
   var { t, applyStaticI18n, setLocale, getLocale, detectLocale } = require_i18n();
   var LIST_REFRESH_MS = 15e3;
   var PING_INTERVAL_MS = 25e3;
@@ -12392,6 +12497,9 @@ ${s3.join("\n")}
     windows: [],
     ws: null,
     wsSessionId: null,
+    // The server has attached us: input sent now reaches the pane. An open socket
+    // alone doesn't mean that yet.
+    wsReady: false,
     pingTimer: null,
     reconnectAttempts: 0,
     reconnectTimer: null,
@@ -12423,8 +12531,7 @@ ${s3.join("\n")}
       loading: false,
       selected: null,
       token: 0,
-      uploadDir: null,
-      transfers: []
+      uploadDir: null
     }
   };
   var el = (id) => document.getElementById(id);
@@ -12480,6 +12587,7 @@ ${s3.join("\n")}
     const ball = el("quickball");
     if (ball) ball.hidden = name !== "terminal";
     if (name !== "terminal") closeQuickPanel();
+    placeUploadTray();
   }
   function storedTheme() {
     try {
@@ -12542,10 +12650,8 @@ ${s3.join("\n")}
       setListState({ loading: false, error: null, sessions: currentListSessions() });
     }
     renderQuickKeys();
-    if (!el("files-modal").hidden) {
-      renderFilesList();
-      renderFileTransfers();
-    }
+    if (!el("files-modal").hidden) renderFilesList();
+    repaintAllUploads();
     if (!el("quickedit-modal").hidden) {
       renderQuickPresets();
       renderQuickComboBuilder({ rebuild: true });
@@ -13141,6 +13247,7 @@ ${s3.join("\n")}
       state.ws.close();
     }
     state.manualClose = false;
+    state.wsReady = false;
     state.wsSessionId = sessionId;
     hideDisconnectBanner();
     const ws = new WebSocket(wsUrlFor(sessionId));
@@ -13153,6 +13260,10 @@ ${s3.join("\n")}
     };
     ws.onmessage = (event) => handleWsMessage(event);
     ws.onclose = () => {
+      if (state.ws === ws) {
+        state.wsReady = false;
+        scheduleUploadsPaint();
+      }
       clearInterval(state.pingTimer);
       if (!state.manualClose && state.currentView === "terminal" && state.wsSessionId === sessionId) {
         scheduleReconnect(sessionId);
@@ -13184,6 +13295,8 @@ ${s3.join("\n")}
     switch (msg.type) {
       case "ready":
         state.grouped = msg.grouped;
+        state.wsReady = true;
+        scheduleUploadsPaint();
         state.term.focus();
         loadWindows(msg.grouped);
         break;
@@ -13276,6 +13389,7 @@ ${s3.join("\n")}
     state.reconnectAttempts = 0;
     if (state.ws) state.ws.close();
     state.ws = null;
+    state.wsReady = false;
     hideDisconnectBanner();
     setCtrlActive(false);
     state.remoteQuickKeys = null;
@@ -13926,6 +14040,337 @@ ${s3.join("\n")}
     });
     button.addEventListener("click", () => handler());
   }
+  var UPLOAD_TICK_MS = 500;
+  var UPLOAD_CLEAR_MS = 5e3;
+  var UPLOAD_BOTTOM_GAP = 64;
+  var uploads = {
+    items: [],
+    // Bumped whenever uploads start from idle; the "2/5" totals cover one run.
+    run: 0,
+    meter: createSpeedMeter(),
+    lanes: { terminal: Promise.resolve(), files: Promise.resolve() },
+    expanded: false,
+    ticker: null,
+    clearTimer: null,
+    frame: null,
+    cursorCovered: 0
+  };
+  var isUploadActive = (item) => item.status === "queued" || item.status === "running";
+  var uploadCanceled = () => Object.assign(new Error(t("files.canceled")), { canceled: true });
+  function enqueueUploads(lane, specs, onBatchDone) {
+    clearTimeout(uploads.clearTimer);
+    if (!uploads.items.some(isUploadActive)) {
+      uploads.run += 1;
+      uploads.meter.reset();
+      dropUploads(isUploadDismissable);
+    }
+    const batch = specs.map((spec) => ({
+      status: "queued",
+      phase: null,
+      loaded: 0,
+      error: null,
+      xhr: null,
+      cancelRequested: false,
+      path: null,
+      reference: null,
+      run: uploads.run,
+      meter: createSpeedMeter(),
+      dirty: true,
+      ...spec
+    }));
+    uploads.items.push(...batch);
+    if (!uploads.ticker) uploads.ticker = setInterval(tickUploads, UPLOAD_TICK_MS);
+    scheduleUploadsPaint();
+    uploads.lanes[lane] = uploads.lanes[lane].then(async () => {
+      const done = [];
+      for (const item of batch) if (await runUpload(item)) done.push(item);
+      if (done.length) onBatchDone(done);
+    }).catch((error) => console.error("[uploads]", error)).then(settleUploads);
+  }
+  async function runUpload(item) {
+    if (item.status !== "queued") return false;
+    updateUpload(item, { status: "running", phase: "preparing" });
+    try {
+      await item.send(item);
+      trackUploadBytes(item, item.total);
+      updateUpload(item, { status: "done" });
+    } catch (error) {
+      updateUpload(item, { status: error.canceled ? "canceled" : "failed", error: filesErrorMessage(error) });
+    }
+    releaseUpload(item);
+    return item.status === "done";
+  }
+  function releaseUpload(item) {
+    item.send = null;
+    item.xhr = null;
+  }
+  function cancelUpload(item) {
+    if (item.status === "queued") {
+      updateUpload(item, { status: "canceled" });
+      releaseUpload(item);
+      settleUploads();
+    } else if (item.status === "running") {
+      item.cancelRequested = true;
+      item.xhr?.abort();
+    }
+  }
+  function settleUploads() {
+    if (uploads.items.some(isUploadActive)) return;
+    clearTimeout(uploads.clearTimer);
+    uploads.clearTimer = setTimeout(() => dropUploads(isUploadDismissable), UPLOAD_CLEAR_MS);
+    scheduleUploadsPaint();
+  }
+  var isUploadDismissable = (item) => item.status === "canceled" || item.status === "done" && !item.reference;
+  function dropUploads(predicate) {
+    uploads.items = uploads.items.filter((item) => {
+      if (!predicate(item)) return true;
+      item.parts?.row.remove();
+      return false;
+    });
+    if (!uploads.items.length) {
+      clearInterval(uploads.ticker);
+      uploads.ticker = null;
+    }
+    scheduleUploadsPaint();
+  }
+  function updateUpload(item, patch) {
+    Object.assign(item, patch, { dirty: true });
+    scheduleUploadsPaint();
+  }
+  function trackUploadBytes(item, loaded) {
+    const now = performance.now();
+    const delta = loaded - item.loaded;
+    item.meter.add(delta, now);
+    uploads.meter.add(delta, now);
+    updateUpload(item, { loaded });
+  }
+  function postUpload(item, url, body, contentType) {
+    return new Promise((resolve, reject) => {
+      if (item.cancelRequested) {
+        reject(uploadCanceled());
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      item.xhr = xhr;
+      xhr.open("POST", url);
+      xhr.setRequestHeader("Content-Type", contentType);
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) trackUploadBytes(item, fractionOf(event.loaded, event.total) * item.total);
+      };
+      xhr.upload.onload = () => updateUpload(item, { phase: "confirming" });
+      xhr.onload = () => {
+        let reply = null;
+        try {
+          reply = JSON.parse(xhr.responseText);
+        } catch {
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && reply && reply.ok) resolve(reply);
+        else reject(new Error(reply && reply.error || t("error.requestFailed")));
+      };
+      xhr.onerror = () => reject(new Error(t("files.networkError")));
+      xhr.onabort = () => reject(uploadCanceled());
+      item.meter.start(performance.now());
+      uploads.meter.start(performance.now());
+      updateUpload(item, { phase: "sending" });
+      xhr.send(body);
+    });
+  }
+  function placeUploadTray() {
+    const slot = el(!el("files-modal").hidden ? "upload-slot-files" : state.currentView === "terminal" ? "upload-slot-terminal" : "upload-slot-list");
+    const tray = el("upload-tray");
+    if (tray.parentElement !== slot) slot.append(tray);
+    paintUploads();
+  }
+  function scheduleUploadsPaint() {
+    if (uploads.frame !== null) return;
+    uploads.frame = requestAnimationFrame(() => {
+      uploads.frame = null;
+      paintUploads();
+    });
+  }
+  function tickUploads() {
+    const running = uploads.items.filter((item) => item.status === "running");
+    for (const item of running) item.dirty = true;
+    if (running.length) scheduleUploadsPaint();
+    keepTrayOffCursor();
+  }
+  function keepTrayOffCursor({ immediately = false } = {}) {
+    const slot = el("upload-slot-terminal");
+    const tray = el("upload-tray");
+    const screen = el("terminal-container").querySelector(".xterm-screen")?.getBoundingClientRect();
+    if (tray.hidden || tray.parentElement !== slot || !screen?.height) return;
+    const rowHeight = screen.height / state.term.rows;
+    const cursor = screen.top + state.term.buffer.active.cursorY * rowHeight;
+    const { top, height } = tray.getBoundingClientRect();
+    const view = el("view-terminal").getBoundingClientRect();
+    const covers = (trayTop) => cursor + 2 * rowHeight > trayTop && cursor - rowHeight < trayTop + height;
+    const atBottom = slot.dataset.edge === "bottom";
+    const otherTop = atBottom ? slot.getBoundingClientRect().top : view.bottom - UPLOAD_BOTTOM_GAP - height;
+    uploads.cursorCovered = covers(top) && !covers(otherTop) ? uploads.cursorCovered + 1 : 0;
+    if (uploads.cursorCovered < (immediately ? 1 : 2)) return;
+    uploads.cursorCovered = 0;
+    slot.dataset.edge = atBottom ? "top" : "bottom";
+  }
+  function repaintAllUploads() {
+    for (const item of uploads.items) item.dirty = true;
+    scheduleUploadsPaint();
+  }
+  function formatTimeLeft(seconds) {
+    if (seconds < 60) return t("uploads.secondsLeft", { n: seconds });
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return t("uploads.minutesLeft", { n: minutes });
+    return t("uploads.hoursLeft", { h: Math.floor(minutes / 60), m: minutes % 60 });
+  }
+  var formatSpeed = (rate) => `${formatBytes(rate)}/s`;
+  function phaseLabel(item) {
+    if (item.phase === "preparing") return t("uploads.preparing");
+    if (item.phase === "confirming") return t("uploads.confirming");
+    return null;
+  }
+  function referencesForOpenSession() {
+    if (state.currentView !== "terminal" || !state.currentSession) return [];
+    return uploads.items.filter((item) => item.reference && item.session.id === state.currentSession.id);
+  }
+  function paintUploads() {
+    const tray = el("upload-tray");
+    const empty = !uploads.items.length;
+    const appearing = tray.hidden && !empty;
+    tray.hidden = empty;
+    for (const slot of document.querySelectorAll(".upload-slot")) slot.hidden = empty || slot !== tray.parentElement;
+    if (empty) return;
+    const now = performance.now();
+    const expanded = uploads.expanded || tray.parentElement.id === "upload-slot-files";
+    tray.dataset.expanded = String(expanded);
+    el("upload-toggle").setAttribute("aria-expanded", String(expanded));
+    const list = el("upload-list");
+    list.hidden = !expanded;
+    if (expanded) {
+      for (const item of uploads.items) {
+        if (!item.parts) list.append(createUploadRow(item));
+        if (item.dirty) paintUploadRow(item, now);
+      }
+    }
+    paintUploadHead(tray, expanded, now);
+    if (appearing) keepTrayOffCursor({ immediately: true });
+  }
+  function paintUploadHead(tray, expanded, now) {
+    const summary = summarizeUploads(uploads.items.filter((item) => item.run === uploads.run));
+    const failed = uploads.items.filter((item) => item.status === "failed");
+    const waiting = uploads.items.filter((item) => item.reference);
+    let title;
+    let stats = "";
+    if (summary.active) {
+      const running = uploads.items.filter((item) => item.status === "running");
+      title = summary.count > 1 ? t("uploads.many", { n: summary.position, total: summary.count }) : running[0]?.name ?? t("uploads.queued");
+      const rate = uploads.meter.rate(now);
+      const left = secondsLeft(summary.total - summary.loaded, rate);
+      const phase = summary.active === 1 && running.length === 1 ? phaseLabel(running[0]) : null;
+      stats = [
+        `${Math.floor(summary.fraction * 100)}%`,
+        phase ?? (rate === null ? null : formatSpeed(rate)),
+        phase || left === null ? null : formatTimeLeft(left)
+      ].filter(Boolean).join(" \xB7 ");
+    } else if (failed.length) {
+      title = t("uploads.failedCount", { n: failed.length });
+      stats = `${failed[0].name}: ${failed[0].error}`;
+    } else if (waiting.length) {
+      title = t("uploads.pendingCount", { n: waiting.length });
+      stats = [...new Set(waiting.map((item) => item.session.name))].join(", ");
+    } else if (summary.done) {
+      title = t("files.uploadedToast", { n: summary.done });
+      stats = formatBytes(summary.total);
+    } else {
+      title = t("files.canceled");
+    }
+    tray.dataset.state = summary.active ? "active" : failed.length ? "failed" : "idle";
+    el("upload-title").textContent = title;
+    el("upload-stats").textContent = stats;
+    const bar = el("upload-bar");
+    bar.hidden = !summary.active;
+    bar.setAttribute("aria-valuenow", String(Math.floor(summary.fraction * 100)));
+    bar.firstElementChild.style.transform = `scaleX(${summary.fraction})`;
+    const action = el("upload-action");
+    const references = summary.active ? [] : referencesForOpenSession();
+    action.dataset.action = summary.active ? "cancel" : references.length ? "insert" : "clear";
+    action.hidden = Boolean(summary.active) && !expanded;
+    action.disabled = references.length > 0 && !state.wsReady;
+    action.classList.toggle("primary", references.length > 0);
+    action.classList.toggle("secondary", !references.length);
+    action.textContent = summary.active ? t("uploads.cancelAll") : references.length ? t("uploads.insert", { n: references.length }) : t("uploads.clear");
+  }
+  function createUploadRow(item) {
+    const make = (tag, className) => Object.assign(document.createElement(tag), { className });
+    const row = make("div", "file-transfer");
+    row.setAttribute("role", "listitem");
+    const body = make("div", "file-transfer-body");
+    const name = make("div", "file-transfer-name");
+    const bar = make("div", "file-transfer-bar");
+    const fill = document.createElement("span");
+    bar.append(fill);
+    const meta = make("div", "file-transfer-meta");
+    body.append(name, bar, meta);
+    const action = make("button", "file-transfer-action");
+    action.type = "button";
+    action.textContent = "\u2715";
+    action.addEventListener("click", () => {
+      if (isUploadActive(item)) cancelUpload(item);
+      else dropUploads((other) => other === item);
+    });
+    row.append(body, action);
+    item.parts = { row, name, fill, meta, action };
+    return row;
+  }
+  function uploadMeta(item, now) {
+    if (item.status === "queued") return `${t("uploads.queued")} \xB7 ${formatBytes(item.total)}`;
+    if (item.status === "canceled") return t("files.canceled");
+    if (item.status === "failed") return item.error;
+    if (item.status === "done") {
+      if (item.reference) return t("uploads.pendingIn", { name: item.session.name });
+      return item.dir ? t("files.uploadedTo", { dir: baseName(item.dir) }) : t("uploads.done");
+    }
+    const phase = phaseLabel(item);
+    if (phase) return phase;
+    const rate = item.meter.rate(now);
+    return [
+      `${formatBytes(item.loaded)} / ${formatBytes(item.total)}`,
+      `${Math.floor(fractionOf(item.loaded, item.total) * 100)}%`,
+      rate === null ? null : formatSpeed(rate)
+    ].filter(Boolean).join(" \xB7 ");
+  }
+  function paintUploadRow(item, now) {
+    item.dirty = false;
+    const { row, name, fill, meta, action } = item.parts;
+    row.dataset.status = item.status;
+    name.textContent = item.name;
+    fill.style.transform = `scaleX(${fractionOf(item.loaded, item.total)})`;
+    meta.textContent = uploadMeta(item, now);
+    const label = isUploadActive(item) ? t("files.cancel") : t("common.close");
+    action.setAttribute("aria-label", label);
+    action.title = label;
+  }
+  function setupUploadTray() {
+    const tray = el("upload-tray");
+    tray.addEventListener("mousedown", (event) => event.preventDefault());
+    el("upload-toggle").addEventListener("click", () => {
+      uploads.expanded = !uploads.expanded;
+      paintUploads();
+      keepTrayOffCursor({ immediately: true });
+    });
+    el("upload-action").addEventListener("click", (event) => {
+      const { action } = event.currentTarget.dataset;
+      if (action === "cancel") uploads.items.filter(isUploadActive).forEach(cancelUpload);
+      else if (action === "insert") insertWaitingReferences();
+      else dropUploads((item) => !isUploadActive(item));
+    });
+    for (const type of ["dragover", "drop"]) {
+      window.addEventListener(type, (event) => {
+        if (event.defaultPrevented || !Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "none";
+      });
+    }
+    placeUploadTray();
+  }
   var PASTE_IMAGE_MAX_EDGE = 1568;
   var PASTE_IMAGE_QUALITY = 0.82;
   var UPLOAD_MAX_BYTES = 32 * 1024 * 1024;
@@ -13948,9 +14393,18 @@ ${s3.join("\n")}
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
-      reader.onerror = () => reject(new Error(t("toast.imageDecodeFailed")));
+      reader.onerror = () => reject(new Error(t("toast.fileReadFailed")));
       reader.readAsDataURL(blob);
     });
+  }
+  var BASE64_CHUNK = 3 * 1024 * 1024;
+  async function base64JsonBody(fields, blob) {
+    const parts = [`${JSON.stringify(fields).slice(0, -1)},"data":"`];
+    for (let offset = 0; offset < blob.size; offset += BASE64_CHUNK) {
+      parts.push(new Blob([await blobToBase64(blob.slice(offset, offset + BASE64_CHUNK))]));
+    }
+    parts.push('"}');
+    return new Blob(parts);
   }
   async function encodeImageForPaste(file) {
     const image = await loadImageElement(file);
@@ -13968,69 +14422,64 @@ ${s3.join("\n")}
         PASTE_IMAGE_QUALITY
       );
     });
-    return { mime, data: await blobToBase64(blob) };
+    return { mime, blob };
   }
   function sendPathReference(filePath) {
     sendWsInput(pathReference(filePath));
   }
-  async function pasteImageFile(file) {
-    const { mime, data } = await encodeImageForPaste(file);
-    const staged = await fetchJson(apiUrl("/api/paste-image"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session: state.currentSession.id, mime, data })
-    });
-    if (staged.clipboard) {
+  async function sendImageForPaste(item, file) {
+    const { mime, blob } = await encodeImageForPaste(file);
+    item.total = blob.size;
+    const body = await base64JsonBody({ session: item.session.id, mime }, blob);
+    const staged = await postUpload(item, apiUrl("/api/paste-image"), body, "application/json");
+    if (!staged.clipboard && !staged.path) throw new Error(t("error.badResponse"));
+    item.clipboard = staged.clipboard === true;
+    item.path = staged.path || null;
+  }
+  async function sendFileForReference(item, file) {
+    const body = await base64JsonBody({ session: item.session.id, name: file.name }, file);
+    const staged = await postUpload(item, apiUrl("/api/upload-file"), body, "application/json");
+    if (!staged.path) throw new Error(t("error.badResponse"));
+    item.path = staged.path;
+  }
+  function sendPickedFiles(files) {
+    const picked = files.filter(Boolean);
+    const session = state.currentSession;
+    if (!picked.length || !session) return;
+    const asImage = picked.length === 1 && picked[0].type.startsWith("image/");
+    enqueueUploads("terminal", picked.map((file) => ({
+      name: file.name,
+      total: file.size,
+      session,
+      send: (item) => asImage ? sendImageForPaste(item, file) : sendFileForReference(item, file),
+      ...!asImage && file.size > UPLOAD_MAX_BYTES ? { status: "failed", error: t("toast.fileTooLarge") } : {}
+    })), deliverToTerminal);
+  }
+  function deliverToTerminal(done) {
+    const { session } = done[0];
+    const onScreen = state.currentView === "terminal" && state.wsReady && state.currentSession?.id === session.id;
+    if (!onScreen) {
+      for (const item of done) updateUpload(item, { reference: item.path });
+      return;
+    }
+    if (done[0].clipboard) {
       sendWsInput("");
       showToast(t("toast.imagePasted"));
-    } else if (staged.path) {
-      sendPathReference(staged.path);
-      showToast(t("toast.filePathSent"));
-    } else {
-      throw new Error(t("error.badResponse"));
+      return;
     }
+    typePathReferences(done.map((item) => item.path));
   }
-  function readFileBase64(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
-      reader.onerror = () => reject(new Error(t("toast.fileReadFailed")));
-      reader.readAsDataURL(file);
-    });
+  function typePathReferences(paths) {
+    paths.forEach(sendPathReference);
+    showToast(paths.length > 1 ? t("toast.filesPathsSent", { n: paths.length }) : t("toast.filePathSent"));
   }
-  async function uploadPlainFile(file) {
-    if (file.size > UPLOAD_MAX_BYTES) throw new Error(t("toast.fileTooLarge"));
-    const data = await readFileBase64(file);
-    const staged = await fetchJson(apiUrl("/api/upload-file"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session: state.currentSession.id, name: file.name, data })
-    });
-    if (!staged.path) throw new Error(t("error.badResponse"));
-    sendPathReference(staged.path);
-    showToast(t("toast.filePathSent"));
-  }
-  async function sendPickedFile(file, { preferClipboard = true } = {}) {
-    if (!file || !state.currentSession) return;
-    const asImage = preferClipboard && typeof file.type === "string" && file.type.startsWith("image/");
-    showToast(t(asImage ? "toast.imageSending" : "toast.fileSending"));
-    try {
-      if (asImage) await pasteImageFile(file);
-      else await uploadPlainFile(file);
-      return true;
-    } catch (error) {
-      showToast(t("toast.fileFailed") + (error?.message || ""));
-      return false;
-    }
-  }
-  async function sendPickedFiles(files) {
-    const picked = files.filter(Boolean);
-    if (!picked.length || !state.currentSession) return;
-    for (const file of picked) {
-      const sent = await sendPickedFile(file, { preferClipboard: picked.length === 1 });
-      if (!sent) return;
-    }
-    if (picked.length > 1) showToast(t("toast.filesPathsSent", { n: picked.length }));
+  function insertWaitingReferences() {
+    const waiting = referencesForOpenSession();
+    if (!waiting.length || !state.wsReady) return;
+    closeFilesSheet();
+    typePathReferences(waiting.map((item) => item.reference));
+    for (const item of waiting) updateUpload(item, { reference: null });
+    settleUploads();
   }
   function setupFileDrop() {
     const view = el("view-terminal");
@@ -14118,6 +14567,7 @@ ${s3.join("\n")}
   function openFilesSheet() {
     if (!state.currentSession) return;
     el("files-modal").hidden = false;
+    placeUploadTray();
     const sameSession = state.files.sessionId === state.currentSession.id && state.files.path;
     loadFilesDir(sameSession ? state.files.path : null, { fallbackToRoot: Boolean(sameSession) });
   }
@@ -14125,8 +14575,9 @@ ${s3.join("\n")}
     el("files-modal").hidden = true;
     el("files-drop").hidden = true;
     state.files.selected = null;
+    placeUploadTray();
   }
-  async function loadFilesDir(dir, { fallbackToRoot = false } = {}) {
+  async function loadFilesDir(dir, { fallbackToRoot = false, quiet = false } = {}) {
     const session = state.currentSession;
     if (!session) return;
     const files = state.files;
@@ -14135,10 +14586,12 @@ ${s3.join("\n")}
     if (files.sessionId !== session.id) {
       Object.assign(files, { sessionId: session.id, path: null, parent: null, entries: [] });
     }
-    files.loading = true;
-    files.error = null;
-    files.selected = null;
-    renderFilesList();
+    if (!quiet) {
+      files.loading = true;
+      files.error = null;
+      files.selected = null;
+      renderFilesList();
+    }
     try {
       const params = { session: session.id };
       if (dir) params.path = dir;
@@ -14148,10 +14601,11 @@ ${s3.join("\n")}
         path: body.path,
         parent: body.parent || null,
         entries: Array.isArray(body.entries) ? body.entries : [],
-        loading: false
+        loading: false,
+        error: null
       });
     } catch (error) {
-      if (token !== files.token) return;
+      if (token !== files.token || quiet) return;
       if (dir && fallbackToRoot) {
         loadFilesDir(null);
         return;
@@ -14160,7 +14614,7 @@ ${s3.join("\n")}
       files.error = filesErrorMessage(error);
     }
     renderFilesList();
-    el("files-list").scrollTop = 0;
+    if (!quiet) el("files-list").scrollTop = 0;
   }
   function fileMeta(entry) {
     const parts = [];
@@ -14357,131 +14811,26 @@ ${s3.join("\n")}
       showToast(copied ? t("toast.copied") : entry.path);
     }
   }
-  function renderFileTransfers() {
-    const box = el("files-transfers");
-    const transfers = state.files.transfers;
-    box.hidden = !transfers.length;
-    box.replaceChildren(...transfers.map((transfer) => {
-      if (!transfer.el) {
-        const row = document.createElement("div");
-        row.className = "file-transfer";
-        const body = document.createElement("div");
-        body.className = "file-transfer-body";
-        const name = document.createElement("div");
-        name.className = "file-transfer-name";
-        const bar = document.createElement("div");
-        bar.className = "file-transfer-bar";
-        const fill = document.createElement("span");
-        bar.append(fill);
-        const meta = document.createElement("div");
-        meta.className = "file-transfer-meta";
-        body.append(name, bar, meta);
-        const action = document.createElement("button");
-        action.type = "button";
-        action.className = "file-transfer-action";
-        action.textContent = "\u2715";
-        action.addEventListener("click", () => {
-          if (transfer.status === "running") transfer.xhr?.abort();
-          else removeFileTransfer(transfer);
-        });
-        row.append(body, action);
-        transfer.el = row;
-        transfer.parts = { name, fill, meta, action };
-      }
-      paintFileTransfer(transfer);
-      return transfer.el;
-    }));
-  }
-  function paintFileTransfer(transfer) {
-    const { name, fill, meta, action } = transfer.parts;
-    transfer.el.dataset.status = transfer.status;
-    const percent = transfer.total ? Math.min(100, Math.round(transfer.loaded / transfer.total * 100)) : 0;
-    name.textContent = transfer.resultName || transfer.name;
-    fill.style.width = `${percent}%`;
-    if (transfer.status === "running") {
-      meta.textContent = `${formatBytes(transfer.loaded)} / ${formatBytes(transfer.total)} \xB7 ${percent}%`;
-    } else if (transfer.status === "done") {
-      meta.textContent = t("files.uploadedTo", { dir: baseName(transfer.dir) });
-    } else if (transfer.status === "canceled") {
-      meta.textContent = t("files.canceled");
-    } else {
-      meta.textContent = transfer.error || t("error.requestFailed");
-    }
-    const label = transfer.status === "running" ? t("files.cancel") : t("common.close");
-    action.setAttribute("aria-label", label);
-    action.title = label;
-  }
-  function removeFileTransfer(transfer) {
-    state.files.transfers = state.files.transfers.filter((item) => item !== transfer);
-    renderFileTransfers();
-  }
-  function uploadOneFile(transfer, file, dir, sessionId) {
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      transfer.xhr = xhr;
-      xhr.open("POST", apiUrl("/api/files/upload", { session: sessionId, dir, name: file.name }));
-      xhr.setRequestHeader("Content-Type", "application/octet-stream");
-      xhr.upload.onprogress = (event) => {
-        transfer.loaded = event.loaded;
-        if (event.lengthComputable) transfer.total = event.total;
-        if (transfer.el) paintFileTransfer(transfer);
-      };
-      xhr.onload = () => {
-        let body = null;
-        try {
-          body = JSON.parse(xhr.responseText);
-        } catch {
-        }
-        if (xhr.status >= 200 && xhr.status < 300 && body && body.ok) resolve(body);
-        else reject(new Error(body && body.error || t("error.requestFailed")));
-      };
-      xhr.onerror = () => reject(new Error(t("files.networkError")));
-      xhr.onabort = () => reject(Object.assign(new Error(t("files.canceled")), { canceled: true }));
-      xhr.send(file);
-    });
-  }
-  async function uploadFilesToDir(files, dir) {
+  function uploadFilesToDir(files, dir) {
     const picked = files.filter(Boolean);
     const session = state.currentSession;
     if (!picked.length || !session || !dir) return;
-    const transfers = picked.map((file) => ({
+    enqueueUploads("files", picked.map((file) => ({
       name: file.name,
-      dir,
       total: file.size,
-      loaded: 0,
-      status: "queued",
-      file
-    }));
-    state.files.transfers.push(...transfers);
-    renderFileTransfers();
-    let uploaded = 0;
-    for (const transfer of transfers) {
-      if (transfer.status !== "queued") continue;
-      transfer.status = "running";
-      renderFileTransfers();
-      try {
-        const result = await uploadOneFile(transfer, transfer.file, dir, session.id);
-        Object.assign(transfer, { status: "done", loaded: transfer.total, resultName: result.name });
-        uploaded += 1;
-        setTimeout(() => {
-          if (transfer.status === "done") removeFileTransfer(transfer);
-        }, 8e3);
-      } catch (error) {
-        transfer.status = error.canceled ? "canceled" : "failed";
-        transfer.error = filesErrorMessage(error);
-        if (error.canceled) setTimeout(() => removeFileTransfer(transfer), 2500);
+      session,
+      dir,
+      send: async (item) => {
+        const url = apiUrl("/api/files/upload", { session: session.id, dir, name: file.name });
+        const saved = await postUpload(item, url, file, "application/octet-stream");
+        item.name = saved.name || item.name;
       }
-      transfer.file = null;
-      transfer.xhr = null;
-      renderFileTransfers();
-    }
-    if (!uploaded) return;
-    if (!el("files-modal").hidden && state.files.sessionId === session.id && state.files.path === dir) {
-      loadFilesDir(dir);
-    } else if (!el("files-modal").hidden && state.files.sessionId === session.id) {
-      renderFilesList();
-    }
-    if (el("files-modal").hidden) showToast(t("files.uploadedToast", { n: uploaded }));
+    })), () => {
+      const { sessionId, path, loading } = state.files;
+      if (!el("files-modal").hidden && sessionId === session.id && path === dir && !loading) {
+        loadFilesDir(dir, { quiet: true });
+      }
+    });
   }
   function setupFilesSheet() {
     const modal = el("files-modal");
@@ -14561,6 +14910,7 @@ ${s3.join("\n")}
     renderQuickKeys();
     setupQuickball();
     setupFilesSheet();
+    setupUploadTray();
   }
   function sendScrollLine(up, clientX, clientY, rect) {
     const term = state.term;

@@ -17,7 +17,7 @@ const SOCKET = 'webfiles';
 const WEB_PORT = 8903;
 const WEB_TOKEN = 'webfilestoken';
 const CDP_PORT = 9250;
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const SHOTS = process.env.SHOTS_DIR || os.tmpdir();
 
 async function waitFor(cdp, expression, timeout = 8000) {
@@ -53,7 +53,8 @@ async function pickFile(cdp, file) {
 }
 
 async function main() {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tmux-desk-webfiles-'));
+  // realpath: tmux reports pane directories resolved, and /var is a symlink on macOS.
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tmux-desk-webfiles-')));
   const project = path.join(scratch, 'project');
   const other = path.join(scratch, 'other');
   const downloads = path.join(scratch, 'downloads');
@@ -141,8 +142,9 @@ async function main() {
     // reporting the feature as broken.
     const live = await cdp.evaluate(`document.getElementById('disconnect-banner').hidden`);
     if (!live) console.log('- skipped: @path reference (terminal attach failed in this environment)');
-    if (live) await clickRow(cdp, '说明.md');
     if (live) {
+      // Still selected from before: the refresh after an upload leaves it alone.
+      check('upload keeps the selected row', await cdp.evaluate(`document.querySelector('.file-row.selected .file-row-name')?.textContent`), '说明.md');
       await cdp.evaluate(`[...document.querySelectorAll('.file-row.selected .file-row-actions button')].find((b) => b.textContent === '引用到终端').click()`);
       await wait(800);
       check('reference closes the sheet', await cdp.evaluate(`document.getElementById('files-modal').hidden`), true);

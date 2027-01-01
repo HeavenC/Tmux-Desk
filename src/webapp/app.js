@@ -14,6 +14,7 @@ const {
 } = require('../shared/quick-key');
 const { createSpring, createVelocityTracker, project, rubberband } = require('../shared/spring');
 const { pathReference } = require('../shared/terminal-path');
+const { createSpeedMeter, fractionOf, secondsLeft, summarizeUploads } = require('./upload-progress');
 const { t, applyStaticI18n, setLocale, getLocale, detectLocale } = require('./i18n');
 
 const LIST_REFRESH_MS = 15000;
@@ -98,6 +99,9 @@ const state = {
   windows: [],
   ws: null,
   wsSessionId: null,
+  // The server has attached us: input sent now reaches the pane. An open socket
+  // alone doesn't mean that yet.
+  wsReady: false,
   pingTimer: null,
   reconnectAttempts: 0,
   reconnectTimer: null,
@@ -122,7 +126,7 @@ const state = {
   // the session's own pane directories; token drops answers from stale loads.
   files: {
     sessionId: null, path: null, parent: null, entries: [], error: null,
-    loading: false, selected: null, token: 0, uploadDir: null, transfers: [],
+    loading: false, selected: null, token: 0, uploadDir: null,
   },
 };
 
@@ -187,6 +191,7 @@ function showView(name) {
   const ball = el('quickball');
   if (ball) ball.hidden = name !== 'terminal';
   if (name !== 'terminal') closeQuickPanel();
+  placeUploadTray();
 }
 
 function storedTheme() {
@@ -252,10 +257,8 @@ function relocalize() {
     setListState({ loading: false, error: null, sessions: currentListSessions() });
   }
   renderQuickKeys();
-  if (!el('files-modal').hidden) {
-    renderFilesList();
-    renderFileTransfers();
-  }
+  if (!el('files-modal').hidden) renderFilesList();
+  repaintAllUploads();
   if (!el('quickedit-modal').hidden) {
     renderQuickPresets();
     renderQuickComboBuilder({ rebuild: true });
@@ -970,6 +973,7 @@ function openSocket(sessionId) {
     state.ws.close();
   }
   state.manualClose = false;
+  state.wsReady = false;
   state.wsSessionId = sessionId;
   hideDisconnectBanner();
   const ws = new WebSocket(wsUrlFor(sessionId));
@@ -983,6 +987,11 @@ function openSocket(sessionId) {
   };
   ws.onmessage = (event) => handleWsMessage(event);
   ws.onclose = () => {
+    // A replaced socket closes late; it must not mark its successor as down.
+    if (state.ws === ws) {
+      state.wsReady = false;
+      scheduleUploadsPaint();
+    }
     clearInterval(state.pingTimer);
     if (!state.manualClose && state.currentView === 'terminal' && state.wsSessionId === sessionId) {
       scheduleReconnect(sessionId);
@@ -1018,6 +1027,8 @@ function handleWsMessage(event) {
   switch (msg.type) {
     case 'ready':
       state.grouped = msg.grouped;
+      state.wsReady = true;
+      scheduleUploadsPaint();
       state.term.focus();
       loadWindows(msg.grouped);
       break;
@@ -1117,6 +1128,7 @@ function backToList() {
   state.reconnectAttempts = 0;
   if (state.ws) state.ws.close();
   state.ws = null;
+  state.wsReady = false;
   hideDisconnectBanner();
   setCtrlActive(false);
   state.remoteQuickKeys = null;
@@ -1828,6 +1840,394 @@ function bindTap(button, handler) {
   button.addEventListener('click', () => handler());
 }
 
+/* ---- Upload tray ----------------------------------------------------------
+   Every upload — referenced into the terminal or put in a session folder — is
+   one row here, with its own progress and speed plus a total for the run. It is
+   deliberately not modal: nothing waits for it, and it never takes focus from
+   the terminal, so typing, scrolling and switching sessions carry on.
+
+   Uploads run in two lanes, each strictly in order: a multi-GB file going into a
+   folder must not hold up a screenshot on its way to the prompt. */
+
+const UPLOAD_TICK_MS = 500;
+const UPLOAD_CLEAR_MS = 5000;
+const UPLOAD_BOTTOM_GAP = 64; // as in styles.css: clears a toast
+
+const uploads = {
+  items: [],
+  // Bumped whenever uploads start from idle; the "2/5" totals cover one run.
+  run: 0,
+  meter: createSpeedMeter(),
+  lanes: { terminal: Promise.resolve(), files: Promise.resolve() },
+  expanded: false,
+  ticker: null,
+  clearTimer: null,
+  frame: null,
+  cursorCovered: 0,
+};
+
+const isUploadActive = (item) => item.status === 'queued' || item.status === 'running';
+const uploadCanceled = () => Object.assign(new Error(t('files.canceled')), { canceled: true });
+
+/* specs: { name, total, session, send(item), ... }. onBatchDone gets the items
+   that made it, once the whole batch has been dealt with. */
+function enqueueUploads(lane, specs, onBatchDone) {
+  clearTimeout(uploads.clearTimer);
+  if (!uploads.items.some(isUploadActive)) {
+    uploads.run += 1;
+    uploads.meter.reset();
+    dropUploads(isUploadDismissable);
+  }
+  const batch = specs.map((spec) => ({
+    status: 'queued', phase: null, loaded: 0, error: null, xhr: null, cancelRequested: false,
+    path: null, reference: null, run: uploads.run, meter: createSpeedMeter(), dirty: true, ...spec,
+  }));
+  uploads.items.push(...batch);
+  if (!uploads.ticker) uploads.ticker = setInterval(tickUploads, UPLOAD_TICK_MS);
+  scheduleUploadsPaint();
+  uploads.lanes[lane] = uploads.lanes[lane].then(async () => {
+    const done = [];
+    for (const item of batch) if (await runUpload(item)) done.push(item);
+    if (done.length) onBatchDone(done);
+  }).catch((error) => console.error('[uploads]', error)).then(settleUploads);
+}
+
+async function runUpload(item) {
+  if (item.status !== 'queued') return false; // canceled while waiting, or rejected up front
+  updateUpload(item, { status: 'running', phase: 'preparing' });
+  try {
+    await item.send(item);
+    trackUploadBytes(item, item.total);
+    updateUpload(item, { status: 'done' });
+  } catch (error) {
+    updateUpload(item, { status: error.canceled ? 'canceled' : 'failed', error: filesErrorMessage(error) });
+  }
+  releaseUpload(item);
+  return item.status === 'done';
+}
+
+// Drop what pins the file's bytes in memory; the row itself can outlive them.
+function releaseUpload(item) {
+  item.send = null;
+  item.xhr = null;
+}
+
+function cancelUpload(item) {
+  if (item.status === 'queued') {
+    updateUpload(item, { status: 'canceled' });
+    releaseUpload(item);
+    settleUploads();
+  } else if (item.status === 'running') {
+    item.cancelRequested = true; // still encoding: there is no request to abort yet
+    item.xhr?.abort();
+  }
+}
+
+// Nothing left to do: let what needs no attention go away by itself. Failures
+// stay until dismissed, and so do files still waiting to be referenced.
+function settleUploads() {
+  if (uploads.items.some(isUploadActive)) return;
+  clearTimeout(uploads.clearTimer);
+  uploads.clearTimer = setTimeout(() => dropUploads(isUploadDismissable), UPLOAD_CLEAR_MS);
+  scheduleUploadsPaint();
+}
+
+const isUploadDismissable = (item) => item.status === 'canceled' || (item.status === 'done' && !item.reference);
+
+function dropUploads(predicate) {
+  uploads.items = uploads.items.filter((item) => {
+    if (!predicate(item)) return true;
+    item.parts?.row.remove();
+    return false;
+  });
+  if (!uploads.items.length) {
+    clearInterval(uploads.ticker);
+    uploads.ticker = null;
+  }
+  scheduleUploadsPaint();
+}
+
+function updateUpload(item, patch) {
+  Object.assign(item, patch, { dirty: true });
+  scheduleUploadsPaint();
+}
+
+function trackUploadBytes(item, loaded) {
+  const now = performance.now();
+  const delta = loaded - item.loaded;
+  item.meter.add(delta, now);
+  uploads.meter.add(delta, now);
+  updateUpload(item, { loaded });
+}
+
+/* POST one body, reporting progress in *file* bytes: a base64 body is a third
+   bigger than the file it carries, and that overhead isn't the user's. XHR
+   because fetch has no upload progress. */
+function postUpload(item, url, body, contentType) {
+  return new Promise((resolve, reject) => {
+    if (item.cancelRequested) { reject(uploadCanceled()); return; }
+    const xhr = new XMLHttpRequest();
+    item.xhr = xhr;
+    xhr.open('POST', url);
+    xhr.setRequestHeader('Content-Type', contentType);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) trackUploadBytes(item, fractionOf(event.loaded, event.total) * item.total);
+    };
+    // Everything is on the wire but the host (or the one behind it, for a
+    // relayed session) hasn't answered yet.
+    xhr.upload.onload = () => updateUpload(item, { phase: 'confirming' });
+    xhr.onload = () => {
+      let reply = null;
+      try { reply = JSON.parse(xhr.responseText); } catch { /* non-JSON */ }
+      if (xhr.status >= 200 && xhr.status < 300 && reply && reply.ok) resolve(reply);
+      else reject(new Error((reply && reply.error) || t('error.requestFailed')));
+    };
+    xhr.onerror = () => reject(new Error(t('files.networkError')));
+    xhr.onabort = () => reject(uploadCanceled());
+    item.meter.start(performance.now());
+    uploads.meter.start(performance.now());
+    updateUpload(item, { phase: 'sending' });
+    xhr.send(body);
+  });
+}
+
+// ---- tray rendering
+
+// The tray floats over the terminal, but sits in the layout of the session list
+// and the files sheet, where there is room to give it.
+function placeUploadTray() {
+  const slot = el(!el('files-modal').hidden ? 'upload-slot-files'
+    : state.currentView === 'terminal' ? 'upload-slot-terminal' : 'upload-slot-list');
+  const tray = el('upload-tray');
+  if (tray.parentElement !== slot) slot.append(tray);
+  paintUploads();
+}
+
+// Progress events outpace the screen; fold them into one paint per frame.
+function scheduleUploadsPaint() {
+  if (uploads.frame !== null) return;
+  uploads.frame = requestAnimationFrame(() => {
+    uploads.frame = null;
+    paintUploads();
+  });
+}
+
+// Runs while there is a tray to look after. A stalled upload sends no progress
+// events, so the falling speed only shows if something repaints without them.
+function tickUploads() {
+  const running = uploads.items.filter((item) => item.status === 'running');
+  for (const item of running) item.dirty = true;
+  if (running.length) scheduleUploadsPaint();
+  keepTrayOffCursor();
+}
+
+/* The prompt usually sits at the bottom, away from the tray — but in a fresh
+   session it is right at the top, underneath it. When the tray covers the line
+   being typed on, move it to the other end. Two ticks in a row, because a TUI
+   redrawing parks the cursor all over the place; and never when the other end
+   would cover it too (a tall list over a small screen), or it would bounce. */
+function keepTrayOffCursor({ immediately = false } = {}) {
+  const slot = el('upload-slot-terminal');
+  const tray = el('upload-tray');
+  const screen = el('terminal-container').querySelector('.xterm-screen')?.getBoundingClientRect();
+  if (tray.hidden || tray.parentElement !== slot || !screen?.height) return;
+  const rowHeight = screen.height / state.term.rows;
+  const cursor = screen.top + state.term.buffer.active.cursorY * rowHeight;
+  const { top, height } = tray.getBoundingClientRect();
+  const view = el('view-terminal').getBoundingClientRect();
+  const covers = (trayTop) => cursor + 2 * rowHeight > trayTop && cursor - rowHeight < trayTop + height;
+  const atBottom = slot.dataset.edge === 'bottom';
+  const otherTop = atBottom ? slot.getBoundingClientRect().top : view.bottom - UPLOAD_BOTTOM_GAP - height;
+  uploads.cursorCovered = covers(top) && !covers(otherTop) ? uploads.cursorCovered + 1 : 0;
+  if (uploads.cursorCovered < (immediately ? 1 : 2)) return;
+  uploads.cursorCovered = 0;
+  slot.dataset.edge = atBottom ? 'top' : 'bottom';
+}
+
+function repaintAllUploads() {
+  for (const item of uploads.items) item.dirty = true;
+  scheduleUploadsPaint();
+}
+
+function formatTimeLeft(seconds) {
+  if (seconds < 60) return t('uploads.secondsLeft', { n: seconds });
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return t('uploads.minutesLeft', { n: minutes });
+  return t('uploads.hoursLeft', { h: Math.floor(minutes / 60), m: minutes % 60 });
+}
+
+const formatSpeed = (rate) => `${formatBytes(rate)}/s`;
+
+function phaseLabel(item) {
+  if (item.phase === 'preparing') return t('uploads.preparing');
+  if (item.phase === 'confirming') return t('uploads.confirming');
+  return null;
+}
+
+// Files already on the host whose @path still has to be typed into the session
+// on screen (it wasn't on screen when they finished).
+function referencesForOpenSession() {
+  if (state.currentView !== 'terminal' || !state.currentSession) return [];
+  return uploads.items.filter((item) => item.reference && item.session.id === state.currentSession.id);
+}
+
+function paintUploads() {
+  const tray = el('upload-tray');
+  const empty = !uploads.items.length;
+  const appearing = tray.hidden && !empty;
+  tray.hidden = empty;
+  for (const slot of document.querySelectorAll('.upload-slot')) slot.hidden = empty || slot !== tray.parentElement;
+  if (empty) return;
+  const now = performance.now();
+  const expanded = uploads.expanded || tray.parentElement.id === 'upload-slot-files';
+  tray.dataset.expanded = String(expanded);
+  el('upload-toggle').setAttribute('aria-expanded', String(expanded));
+  const list = el('upload-list');
+  list.hidden = !expanded;
+  if (expanded) {
+    for (const item of uploads.items) {
+      if (!item.parts) list.append(createUploadRow(item));
+      if (item.dirty) paintUploadRow(item, now);
+    }
+  }
+  paintUploadHead(tray, expanded, now);
+  if (appearing) keepTrayOffCursor({ immediately: true });
+}
+
+function paintUploadHead(tray, expanded, now) {
+  const summary = summarizeUploads(uploads.items.filter((item) => item.run === uploads.run));
+  const failed = uploads.items.filter((item) => item.status === 'failed');
+  const waiting = uploads.items.filter((item) => item.reference);
+  let title;
+  let stats = '';
+  if (summary.active) {
+    const running = uploads.items.filter((item) => item.status === 'running');
+    title = summary.count > 1
+      ? t('uploads.many', { n: summary.position, total: summary.count })
+      : (running[0]?.name ?? t('uploads.queued'));
+    const rate = uploads.meter.rate(now);
+    const left = secondsLeft(summary.total - summary.loaded, rate);
+    // Nothing moving because the only file is being encoded or confirmed: say
+    // which, rather than show a speed that drops to zero.
+    const phase = summary.active === 1 && running.length === 1 ? phaseLabel(running[0]) : null;
+    stats = [
+      `${Math.floor(summary.fraction * 100)}%`,
+      phase ?? (rate === null ? null : formatSpeed(rate)),
+      phase || left === null ? null : formatTimeLeft(left),
+    ].filter(Boolean).join(' · ');
+  } else if (failed.length) {
+    title = t('uploads.failedCount', { n: failed.length });
+    stats = `${failed[0].name}: ${failed[0].error}`;
+  } else if (waiting.length) {
+    title = t('uploads.pendingCount', { n: waiting.length });
+    stats = [...new Set(waiting.map((item) => item.session.name))].join(', ');
+  } else if (summary.done) {
+    title = t('files.uploadedToast', { n: summary.done });
+    stats = formatBytes(summary.total);
+  } else {
+    title = t('files.canceled');
+  }
+  tray.dataset.state = summary.active ? 'active' : (failed.length ? 'failed' : 'idle');
+  el('upload-title').textContent = title;
+  el('upload-stats').textContent = stats;
+  const bar = el('upload-bar');
+  bar.hidden = !summary.active;
+  bar.setAttribute('aria-valuenow', String(Math.floor(summary.fraction * 100)));
+  bar.firstElementChild.style.transform = `scaleX(${summary.fraction})`;
+
+  const action = el('upload-action');
+  const references = summary.active ? [] : referencesForOpenSession();
+  action.dataset.action = summary.active ? 'cancel' : (references.length ? 'insert' : 'clear');
+  // Collapsed, a stray tap must not be able to cancel a whole run.
+  action.hidden = Boolean(summary.active) && !expanded;
+  action.disabled = references.length > 0 && !state.wsReady;
+  action.classList.toggle('primary', references.length > 0);
+  action.classList.toggle('secondary', !references.length);
+  action.textContent = summary.active ? t('uploads.cancelAll')
+    : references.length ? t('uploads.insert', { n: references.length }) : t('uploads.clear');
+}
+
+function createUploadRow(item) {
+  const make = (tag, className) => Object.assign(document.createElement(tag), { className });
+  const row = make('div', 'file-transfer');
+  row.setAttribute('role', 'listitem');
+  const body = make('div', 'file-transfer-body');
+  const name = make('div', 'file-transfer-name');
+  const bar = make('div', 'file-transfer-bar');
+  const fill = document.createElement('span');
+  bar.append(fill);
+  const meta = make('div', 'file-transfer-meta');
+  body.append(name, bar, meta);
+  const action = make('button', 'file-transfer-action');
+  action.type = 'button';
+  action.textContent = '✕';
+  action.addEventListener('click', () => {
+    if (isUploadActive(item)) cancelUpload(item);
+    else dropUploads((other) => other === item);
+  });
+  row.append(body, action);
+  item.parts = { row, name, fill, meta, action };
+  return row;
+}
+
+function uploadMeta(item, now) {
+  if (item.status === 'queued') return `${t('uploads.queued')} · ${formatBytes(item.total)}`;
+  if (item.status === 'canceled') return t('files.canceled');
+  if (item.status === 'failed') return item.error;
+  if (item.status === 'done') {
+    if (item.reference) return t('uploads.pendingIn', { name: item.session.name });
+    return item.dir ? t('files.uploadedTo', { dir: baseName(item.dir) }) : t('uploads.done');
+  }
+  const phase = phaseLabel(item);
+  if (phase) return phase;
+  const rate = item.meter.rate(now);
+  return [
+    `${formatBytes(item.loaded)} / ${formatBytes(item.total)}`,
+    `${Math.floor(fractionOf(item.loaded, item.total) * 100)}%`,
+    rate === null ? null : formatSpeed(rate),
+  ].filter(Boolean).join(' · ');
+}
+
+function paintUploadRow(item, now) {
+  item.dirty = false;
+  const { row, name, fill, meta, action } = item.parts;
+  row.dataset.status = item.status;
+  name.textContent = item.name;
+  fill.style.transform = `scaleX(${fractionOf(item.loaded, item.total)})`;
+  meta.textContent = uploadMeta(item, now);
+  const label = isUploadActive(item) ? t('files.cancel') : t('common.close');
+  action.setAttribute('aria-label', label);
+  action.title = label;
+}
+
+function setupUploadTray() {
+  const tray = el('upload-tray');
+  // Pressing anything in here must not pull focus out of the terminal: the user
+  // is very likely mid-sentence, and on a phone the keyboard would drop.
+  tray.addEventListener('mousedown', (event) => event.preventDefault());
+  el('upload-toggle').addEventListener('click', () => {
+    uploads.expanded = !uploads.expanded;
+    paintUploads();
+    keepTrayOffCursor({ immediately: true }); // now, not a second later under the finger
+  });
+  el('upload-action').addEventListener('click', (event) => {
+    const { action } = event.currentTarget.dataset;
+    if (action === 'cancel') uploads.items.filter(isUploadActive).forEach(cancelUpload);
+    else if (action === 'insert') insertWaitingReferences();
+    else dropUploads((item) => !isUploadActive(item));
+  });
+  // A file dropped where nothing takes it makes the browser navigate to it —
+  // and take every running upload down with the page.
+  for (const type of ['dragover', 'drop']) {
+    window.addEventListener(type, (event) => {
+      if (event.defaultPrevented || !Array.from(event.dataTransfer?.types || []).includes('Files')) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'none';
+    });
+  }
+  placeUploadTray();
+}
+
 /* ---- Send a photo or a file into the session -----------------------------
    No escape sequence carries file bytes into a pane, so both routes upload to
    the *session host* first and then type something the foreground program can
@@ -1865,9 +2265,25 @@ function blobToBase64(blob) {
     // readAsDataURL, not btoa over the bytes: btoa needs a binary string and
     // building one from a multi-MB buffer blows the argument limit.
     reader.onload = () => resolve(String(reader.result).split(',', 2)[1] || '');
-    reader.onerror = () => reject(new Error(t('toast.imageDecodeFailed')));
+    reader.onerror = () => reject(new Error(t('toast.fileReadFailed')));
     reader.readAsDataURL(blob);
   });
+}
+
+// A multiple of 3, so every piece encodes without padding and they concatenate
+// into one valid base64 string.
+const BASE64_CHUNK = 3 * 1024 * 1024;
+
+/* `{...fields, "data": "<base64>"}` as a Blob, encoded a piece at a time. Doing
+   a 32MB file in one go builds 40MB+ strings on the main thread, which is a
+   visible hitch in a terminal someone is typing into. */
+async function base64JsonBody(fields, blob) {
+  const parts = [`${JSON.stringify(fields).slice(0, -1)},"data":"`];
+  for (let offset = 0; offset < blob.size; offset += BASE64_CHUNK) {
+    parts.push(new Blob([await blobToBase64(blob.slice(offset, offset + BASE64_CHUNK))]));
+  }
+  parts.push('"}');
+  return new Blob(parts);
 }
 
 /* Screenshots stay PNG (JPEG artifacts wreck small text, which is most of what
@@ -1888,7 +2304,7 @@ async function encodeImageForPaste(file) {
       PASTE_IMAGE_QUALITY,
     );
   });
-  return { mime, data: await blobToBase64(blob) };
+  return { mime, blob };
 }
 
 // Type an uploaded file's absolute path as an agent-style reference.
@@ -1896,77 +2312,78 @@ function sendPathReference(filePath) {
   sendWsInput(pathReference(filePath));
 }
 
-async function pasteImageFile(file) {
-  const { mime, data } = await encodeImageForPaste(file);
-  const staged = await fetchJson(apiUrl('/api/paste-image'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session: state.currentSession.id, mime, data }),
-  });
-  if (staged.clipboard) {
+async function sendImageForPaste(item, file) {
+  const { mime, blob } = await encodeImageForPaste(file);
+  item.total = blob.size; // the downscaled copy is what actually travels
+  const body = await base64JsonBody({ session: item.session.id, mime }, blob);
+  const staged = await postUpload(item, apiUrl('/api/paste-image'), body, 'application/json');
+  if (!staged.clipboard && !staged.path) throw new Error(t('error.badResponse'));
+  // No clipboard on that host: reference the absolute path instead. Agents read
+  // an image path just as happily, and the file stays put for a day.
+  item.clipboard = staged.clipboard === true;
+  item.path = staged.path || null;
+}
+
+async function sendFileForReference(item, file) {
+  const body = await base64JsonBody({ session: item.session.id, name: file.name }, file);
+  const staged = await postUpload(item, apiUrl('/api/upload-file'), body, 'application/json');
+  if (!staged.path) throw new Error(t('error.badResponse'));
+  item.path = staged.path;
+}
+
+function sendPickedFiles(files) {
+  const picked = files.filter(Boolean);
+  // Pinned now: the user is free to open another session while this runs.
+  const session = state.currentSession;
+  if (!picked.length || !session) return;
+  // Images keep the clipboard route (a pasted picture is what an agent wants to
+  // *see*); anything else can only be referenced by path. Several files can't
+  // use the clipboard at all — it holds one picture.
+  const asImage = picked.length === 1 && picked[0].type.startsWith('image/');
+  enqueueUploads('terminal', picked.map((file) => ({
+    name: file.name,
+    total: file.size,
+    session,
+    send: (item) => (asImage ? sendImageForPaste(item, file) : sendFileForReference(item, file)),
+    ...(!asImage && file.size > UPLOAD_MAX_BYTES ? { status: 'failed', error: t('toast.fileTooLarge') } : {}),
+  })), deliverToTerminal);
+}
+
+/* Type the references in one go once the batch is through, not one by one as
+   files land: the user keeps typing meanwhile, and five insertions would be
+   scattered through their sentence.
+
+   If they have moved on to another session (or the connection is down), typing
+   would hit the wrong prompt or vanish — so keep the paths and offer them from
+   the tray when that session is back on screen. */
+function deliverToTerminal(done) {
+  const { session } = done[0];
+  const onScreen = state.currentView === 'terminal' && state.wsReady && state.currentSession?.id === session.id;
+  if (!onScreen) {
+    for (const item of done) updateUpload(item, { reference: item.path });
+    return;
+  }
+  if (done[0].clipboard) {
     sendWsInput('\x16');
     showToast(t('toast.imagePasted'));
-  } else if (staged.path) {
-    // No clipboard on that host — reference the absolute path instead. Agents
-    // read an image path just as happily, and the file stays put for a day.
-    sendPathReference(staged.path);
-    showToast(t('toast.filePathSent'));
-  } else {
-    throw new Error(t('error.badResponse'));
+    return;
   }
+  typePathReferences(done.map((item) => item.path));
 }
 
-function readFileBase64(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    // readAsDataURL, not btoa over the bytes: btoa needs a binary string and
-    // building one from a multi-MB buffer blows the argument limit.
-    reader.onload = () => resolve(String(reader.result).split(',', 2)[1] || '');
-    reader.onerror = () => reject(new Error(t('toast.fileReadFailed')));
-    reader.readAsDataURL(file);
-  });
+function typePathReferences(paths) {
+  paths.forEach(sendPathReference);
+  showToast(paths.length > 1 ? t('toast.filesPathsSent', { n: paths.length }) : t('toast.filePathSent'));
 }
 
-async function uploadPlainFile(file) {
-  if (file.size > UPLOAD_MAX_BYTES) throw new Error(t('toast.fileTooLarge'));
-  const data = await readFileBase64(file);
-  const staged = await fetchJson(apiUrl('/api/upload-file'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session: state.currentSession.id, name: file.name, data }),
-  });
-  if (!staged.path) throw new Error(t('error.badResponse'));
-  sendPathReference(staged.path);
-  showToast(t('toast.filePathSent'));
-}
-
-async function sendPickedFile(file, { preferClipboard = true } = {}) {
-  if (!file || !state.currentSession) return;
-  // Images keep the clipboard route (a pasted picture is what an agent wants to
-  // *see*); anything else can only be referenced by path. A multi-file drop
-  // can't use the clipboard at all — it holds one picture.
-  const asImage = preferClipboard && typeof file.type === 'string' && file.type.startsWith('image/');
-  showToast(t(asImage ? 'toast.imageSending' : 'toast.fileSending'));
-  try {
-    if (asImage) await pasteImageFile(file);
-    else await uploadPlainFile(file);
-    return true;
-  } catch (error) {
-    showToast(t('toast.fileFailed') + (error?.message || ''));
-    return false;
-  }
-}
-
-/* Upload one after another: each one types its own `@path` into the prompt, and
-   interleaving those writes would shuffle the references together. */
-async function sendPickedFiles(files) {
-  const picked = files.filter(Boolean);
-  if (!picked.length || !state.currentSession) return;
-  for (const file of picked) {
-    const sent = await sendPickedFile(file, { preferClipboard: picked.length === 1 });
-    if (!sent) return;
-  }
-  if (picked.length > 1) showToast(t('toast.filesPathsSent', { n: picked.length }));
+function insertWaitingReferences() {
+  const waiting = referencesForOpenSession();
+  if (!waiting.length || !state.wsReady) return;
+  // Otherwise the sheet would hide the prompt the paths just went into.
+  closeFilesSheet();
+  typePathReferences(waiting.map((item) => item.reference));
+  for (const item of waiting) updateUpload(item, { reference: null });
+  settleUploads();
 }
 
 /* Desktop browsers can drop files straight onto the terminal. The drop still
@@ -2072,6 +2489,7 @@ function filesErrorMessage(error) {
 function openFilesSheet() {
   if (!state.currentSession) return;
   el('files-modal').hidden = false;
+  placeUploadTray();
   const sameSession = state.files.sessionId === state.currentSession.id && state.files.path;
   // Reopening returns to the folder the user was in, if it still exists.
   loadFilesDir(sameSession ? state.files.path : null, { fallbackToRoot: Boolean(sameSession) });
@@ -2081,9 +2499,12 @@ function closeFilesSheet() {
   el('files-modal').hidden = true;
   el('files-drop').hidden = true;
   state.files.selected = null;
+  placeUploadTray();
 }
 
-async function loadFilesDir(dir, { fallbackToRoot = false } = {}) {
+/* quiet: refresh the folder on screen without disturbing it — same scroll
+   position, same selected row, and a failure leaves the old listing up. */
+async function loadFilesDir(dir, { fallbackToRoot = false, quiet = false } = {}) {
   const session = state.currentSession;
   if (!session) return;
   const files = state.files;
@@ -2092,10 +2513,12 @@ async function loadFilesDir(dir, { fallbackToRoot = false } = {}) {
   if (files.sessionId !== session.id) {
     Object.assign(files, { sessionId: session.id, path: null, parent: null, entries: [] });
   }
-  files.loading = true;
-  files.error = null;
-  files.selected = null;
-  renderFilesList();
+  if (!quiet) {
+    files.loading = true;
+    files.error = null;
+    files.selected = null;
+    renderFilesList();
+  }
   try {
     const params = { session: session.id };
     if (dir) params.path = dir;
@@ -2106,9 +2529,10 @@ async function loadFilesDir(dir, { fallbackToRoot = false } = {}) {
       parent: body.parent || null,
       entries: Array.isArray(body.entries) ? body.entries : [],
       loading: false,
+      error: null,
     });
   } catch (error) {
-    if (token !== files.token) return;
+    if (token !== files.token || quiet) return;
     if (dir && fallbackToRoot) {
       loadFilesDir(null);
       return;
@@ -2117,7 +2541,7 @@ async function loadFilesDir(dir, { fallbackToRoot = false } = {}) {
     files.error = filesErrorMessage(error);
   }
   renderFilesList();
-  el('files-list').scrollTop = 0;
+  if (!quiet) el('files-list').scrollTop = 0;
 }
 
 function fileMeta(entry) {
@@ -2313,128 +2737,28 @@ async function copySessionPath(entry) {
   }
 }
 
-/* Upload transfers: one row each, updated in place while the XHR reports
-   progress; uploads run one after another into the folder they were aimed at. */
-
-function renderFileTransfers() {
-  const box = el('files-transfers');
-  const transfers = state.files.transfers;
-  box.hidden = !transfers.length;
-  box.replaceChildren(...transfers.map((transfer) => {
-    if (!transfer.el) {
-      const row = document.createElement('div');
-      row.className = 'file-transfer';
-      const body = document.createElement('div');
-      body.className = 'file-transfer-body';
-      const name = document.createElement('div');
-      name.className = 'file-transfer-name';
-      const bar = document.createElement('div');
-      bar.className = 'file-transfer-bar';
-      const fill = document.createElement('span');
-      bar.append(fill);
-      const meta = document.createElement('div');
-      meta.className = 'file-transfer-meta';
-      body.append(name, bar, meta);
-      const action = document.createElement('button');
-      action.type = 'button';
-      action.className = 'file-transfer-action';
-      action.textContent = '✕';
-      action.addEventListener('click', () => {
-        if (transfer.status === 'running') transfer.xhr?.abort();
-        else removeFileTransfer(transfer);
-      });
-      row.append(body, action);
-      transfer.el = row;
-      transfer.parts = { name, fill, meta, action };
-    }
-    paintFileTransfer(transfer);
-    return transfer.el;
-  }));
-}
-
-function paintFileTransfer(transfer) {
-  const { name, fill, meta, action } = transfer.parts;
-  transfer.el.dataset.status = transfer.status;
-  const percent = transfer.total ? Math.min(100, Math.round((transfer.loaded / transfer.total) * 100)) : 0;
-  name.textContent = transfer.resultName || transfer.name;
-  fill.style.width = `${percent}%`;
-  if (transfer.status === 'running') {
-    meta.textContent = `${formatBytes(transfer.loaded)} / ${formatBytes(transfer.total)} · ${percent}%`;
-  } else if (transfer.status === 'done') {
-    meta.textContent = t('files.uploadedTo', { dir: baseName(transfer.dir) });
-  } else if (transfer.status === 'canceled') {
-    meta.textContent = t('files.canceled');
-  } else {
-    meta.textContent = transfer.error || t('error.requestFailed');
-  }
-  const label = transfer.status === 'running' ? t('files.cancel') : t('common.close');
-  action.setAttribute('aria-label', label);
-  action.title = label;
-}
-
-function removeFileTransfer(transfer) {
-  state.files.transfers = state.files.transfers.filter((item) => item !== transfer);
-  renderFileTransfers();
-}
-
-function uploadOneFile(transfer, file, dir, sessionId) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    transfer.xhr = xhr;
-    xhr.open('POST', apiUrl('/api/files/upload', { session: sessionId, dir, name: file.name }));
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.upload.onprogress = (event) => {
-      transfer.loaded = event.loaded;
-      if (event.lengthComputable) transfer.total = event.total;
-      if (transfer.el) paintFileTransfer(transfer);
-    };
-    xhr.onload = () => {
-      let body = null;
-      try { body = JSON.parse(xhr.responseText); } catch { /* non-JSON */ }
-      if (xhr.status >= 200 && xhr.status < 300 && body && body.ok) resolve(body);
-      else reject(new Error((body && body.error) || t('error.requestFailed')));
-    };
-    xhr.onerror = () => reject(new Error(t('files.networkError')));
-    xhr.onabort = () => reject(Object.assign(new Error(t('files.canceled')), { canceled: true }));
-    xhr.send(file);
-  });
-}
-
-async function uploadFilesToDir(files, dir) {
+function uploadFilesToDir(files, dir) {
   const picked = files.filter(Boolean);
   const session = state.currentSession;
   if (!picked.length || !session || !dir) return;
-  const transfers = picked.map((file) => ({
-    name: file.name, dir, total: file.size, loaded: 0, status: 'queued', file,
-  }));
-  state.files.transfers.push(...transfers);
-  renderFileTransfers();
-  let uploaded = 0;
-  for (const transfer of transfers) {
-    if (transfer.status !== 'queued') continue;
-    transfer.status = 'running';
-    renderFileTransfers();
-    try {
-      const result = await uploadOneFile(transfer, transfer.file, dir, session.id);
-      Object.assign(transfer, { status: 'done', loaded: transfer.total, resultName: result.name });
-      uploaded += 1;
-      setTimeout(() => { if (transfer.status === 'done') removeFileTransfer(transfer); }, 8000);
-    } catch (error) {
-      transfer.status = error.canceled ? 'canceled' : 'failed';
-      transfer.error = filesErrorMessage(error);
-      if (error.canceled) setTimeout(() => removeFileTransfer(transfer), 2500);
+  enqueueUploads('files', picked.map((file) => ({
+    name: file.name,
+    total: file.size,
+    session,
+    dir,
+    send: async (item) => {
+      const url = apiUrl('/api/files/upload', { session: session.id, dir, name: file.name });
+      const saved = await postUpload(item, url, file, 'application/octet-stream');
+      item.name = saved.name || item.name; // renamed if the folder already had one
+    },
+  })), () => {
+    // Not while a folder is loading: the refresh would supersede that request
+    // and undo the navigation.
+    const { sessionId, path, loading } = state.files;
+    if (!el('files-modal').hidden && sessionId === session.id && path === dir && !loading) {
+      loadFilesDir(dir, { quiet: true });
     }
-    transfer.file = null;
-    transfer.xhr = null;
-    renderFileTransfers();
-  }
-  if (!uploaded) return;
-  if (!el('files-modal').hidden && state.files.sessionId === session.id && state.files.path === dir) {
-    loadFilesDir(dir);
-  } else if (!el('files-modal').hidden && state.files.sessionId === session.id) {
-    renderFilesList();
-  }
-  if (el('files-modal').hidden) showToast(t('files.uploadedToast', { n: uploaded }));
+  });
 }
 
 function setupFilesSheet() {
@@ -2520,6 +2844,7 @@ function setupToolbar() {
   renderQuickKeys();
   setupQuickball();
   setupFilesSheet();
+  setupUploadTray();
 }
 
 function sendScrollLine(up, clientX, clientY, rect) {
